@@ -1,6 +1,6 @@
 -- neutron: Behringer Neutron-inspired paraphonic synth
--- v0.9 -- osc + filter + fx + amp/filter ADSR + LFO + UNISON/PARA toggle,
--- PWM, hard sync, filter key tracking, drive tone. no virtual patching yet.
+-- v1.2 -- osc + filter + fx + amp/filter ADSR + 2 LFOs + UNISON/PARA toggle,
+-- PWM, hard sync, filter key tracking, drive tone, 6x15 grid patch bay.
 --
 -- (hold K1 and press K2 on the norns itself for the full on-board manual;
 -- it stays open until you press K2 again)
@@ -27,8 +27,7 @@
 -- whichever note was most recently played (OSC/FILTER page "key track"
 -- controls how much).
 --
--- grid (16x8) -- deliberately minimal, the rest of the grid is reserved for
--- a future virtual patch bay and is left dark for now:
+-- grid (16x8): two keyboards, a column of buttons, and the patch bay:
 --   row 7, cols 1-15 : keyboard for oscillator 1 (PARA) / either osc (UNISON)
 --   row 8, cols 1-15 : keyboard for oscillator 2 (PARA) / either osc (UNISON)
 --              (within a row, the root pitch class is lit bright, the fifth
@@ -42,11 +41,15 @@
 --   col 16, row 6 : HOLD -- latch notes as drones instead of needing to hold a key
 --   col 16, row 7 : toggle UNISON / PARA (see above)
 --   col 16, row 8 : unused for now
---   rows 1-6, cols 1-15 : unused for now (reserved for virtual patching)
+--   rows 1-6, cols 1-15 : PATCH BAY -- rows are sources (LFO, filter env,
+--              amp env, osc1, osc2, LFO2), columns are destinations
+--              (osc pitch/shape/pw, mix, cutoff, res, drive, delay
+--              time/fb, lfo rate, vca, noise). press to add / select /
+--              remove a cable; amounts are set on the PATCH screen page.
 --
 -- ALL parameter editing happens on the norns screen + encoders, not the
 -- grid -- the top of the screen is a tab bar across six pages:
---   OSC | FILTER | FX | AMP ENV | FLT ENV | LFO
+--   OSC | FILTER | FX | AMP ENV | FLT ENV | LFO | PATCH
 -- a page with more parameters than fit on screen scrolls automatically as
 -- you move focus with E2, with a small "i/N" counter top-right as a reminder
 -- there's more below.
@@ -57,6 +60,7 @@
 --
 -- K2 : panic (all notes off) -- same as col 16, row 5
 -- K3 : toggle HOLD (drone latch) -- same as col 16, row 6
+-- hold K1 + turn E2 / E3 : osc1 / osc2 octave
 -- hold K1 + press K2 : open the on-board manual (stays open; E2 scrolls,
 --                      E3 jumps a page, K2 closes it)
 
@@ -64,8 +68,9 @@ engine.name = 'Neutron'
 
 local g = grid.connect()
 
-local PAGES = { "OSC", "FILTER", "FX", "AMP ENV", "FLT ENV", "LFO" }
-local PAGE_TABS = { "OSC", "FLT", "FX", "AENV", "FENV", "LFO" }
+local PAGES = { "OSC", "FILTER", "FX", "AMP ENV", "FLT ENV", "LFO", "PATCH" }
+local PAGE_TABS = { "OSC", "FLT", "FX", "AMP", "FEN", "LFO", "PAT" }
+local PATCH_PAGE = 7
 
 -- help text: short phrases, each wrapped to fit the actual screen width at
 -- display time via screen.text_extents (measured, not guessed) -- see
@@ -89,7 +94,7 @@ local HELP_TEXT = {
   "5: panic, all notes off",
   "6: HOLD, latch notes as drones",
   "7: UNI / PARA mode",
-  "Rows 1-6 are reserved for patching later.",
+  "Rows 1-6: the patch bay (see PATCH below).",
   "",
   "== MODES ==",
   "PARA (default): each row plays only its own oscillator. Press a key on both rows for two notes at once.",
@@ -98,14 +103,40 @@ local HELP_TEXT = {
   "HOLD: keys stay on after release. Press the same key again to stop it.",
   "Changing an octave or the root while notes sound (held or latched) retunes them in place, so you can move a drone around without restarting it.",
   "",
+  "== PATCH BAY ==",
+  "Grid rows 1-6 are SOURCES, columns 1-15 are DESTINATIONS. A lit key is a cable from that row's source to that column's destination.",
+  "Rows: 1 LFO, 2 filter env, 3 amp env, 4 osc1, 5 osc2, 6 LFO2.",
+  "Columns: 1 osc1 pitch, 2 osc2 pitch, 3 osc1 shape, 4 osc2 shape, 5 osc1 pw, 6 osc2 pw, 7 osc mix, 8 cutoff, 9 resonance, 10 drive, 11 delay time, 12 delay feedback, 13 lfo rate, 14 vca (volume), 15 noise level.",
+  "Press an empty key: new cable, amount +0.50. Press another cable: select it. Press the selected cable again: remove it.",
+  "Touching the patch bay jumps to the PATCH page. There, E2 picks a cable and E3 sets its amount from -1 to +1. Negative flips the direction.",
+  "Brighter keys mean bigger amounts. The selected cable is fully lit.",
+  "Amounts are fine near zero: small amounts make small changes. For pitch and cutoff cables the PATCH page shows the real depth, e.g. +-12 ct or +-0.5 oct.",
+  "",
+  "== PATCH RECIPES ==",
+  "Each recipe: press the grid key at row R, column C, then set the amount with E3 on the PATCH page.",
+  "VIBRATO (slight pitch wobble): row 1 col 1 (LFO > osc1 pitch) and row 1 col 2 (LFO > osc2 pitch). Amount about 0.15 (+-27 ct). LFO page: rate about 5 hz, shape SIN.",
+  "SLOW DETUNE DRIFT: row 6 col 2 (LFO2 > osc2 pitch), amount 0.10. LFO page: lfo2 rate 0.1 hz, lfo2 shape RND. Osc2 slowly wanders against osc1.",
+  "FIXED DETUNE (no movement): not a patch -- set osc2 fine to +7 ct on the OSC page.",
+  "TREMOLO: row 1 col 14 (LFO > vca), amount 0.7.",
+  "WAH: row 1 col 8 (LFO > cutoff), amount 0.5. Cutoff around 800 hz, resonance 0.5.",
+  "PWM: osc1 shape fully square, then row 1 col 5 (LFO > osc1 pw), amount 0.6, LFO rate about 0.5 hz.",
+  "PLUCK: row 3 col 8 (amp env > cutoff), amount 0.7, cutoff low, short decay, sustain low.",
+  "FM: row 5 col 1 (osc2 > osc1 pitch), amount 0.4. Change osc2's octave or key to change the tone.",
+  "RANDOM STEPS (S&H): row 6 col 8 (LFO2 > cutoff), amount 0.5, lfo2 shape S&H, lfo2 rate 6 hz.",
+  "The LFO page depths still work as fixed connections, on top of any cables.",
+  "The PATCH page also shows dsp: how busy the sound engine is. Each cable costs a little. Near 100% the sound breaks up, so remove cables if it climbs high.",
+  "If the screen ever says NO SOUND ENGINE, the engine failed to start: do SYSTEM > RESTART. If it keeps happening, check that only one Engine_Neutron.sc exists in dust.",
+  "",
   "== CONTROLS ==",
   "E1: change page",
   "E2: select parameter",
   "E3: change value",
   "K2: panic",
   "K3: HOLD on/off",
+  "K1 + E2: osc1 octave up/down",
+  "K1 + E3: osc2 octave up/down",
   "K1+K2: open this manual",
-  "Top line: page tabs. Second line: root note, octave of osc 1 and 2, HLD if hold is on, and the mode (UNI or PARA).",
+  "Top line: page tabs, the current one inverted. Second line: root note, octave of osc 1 and 2, HLD if hold is on, a pulsing dot while notes sound, and the mode (UNI or PARA).",
   "",
   "== OSC PAGE ==",
   "root: transposes both keyboards (default C).",
@@ -113,7 +144,8 @@ local HELP_TEXT = {
   "osc balance: left is only osc1, right is only osc2, center is both equally.",
   "osc1/osc2 pw: pulse width, only audible on the square shape.",
   "osc2 sync: osc2 restarts its wave every cycle of osc1, so it takes osc1's PITCH, and osc2's own note only changes its TIMBRE (bright, tearing). This is one oscillator's sound, not two voices. Unlike UNI, which layers two independent oscillators on one key.",
-  "drift: slow analog-style pitch wander in cents. 0 is perfectly stable.",
+  "drift: slow analog-style pitch wander in cents, each oscillator on its own. With both oscillators on the same note this makes the sound slowly swirl by itself, like a real analog synth. Set 0 for a perfectly still sound.",
+  "osc1/osc2 fine: fine tune in cents. Osc2 at +5..+10 ct thickens the sound.",
   "noise: noise level.",
   "glide: time to slide between notes.",
   "",
@@ -132,13 +164,16 @@ local HELP_TEXT = {
   "== ENVELOPES ==",
   "AENV: volume envelope.",
   "FENV: filter envelope. Env amount can be negative to sweep the filter down.",
-  "Both have attack, decay, sustain and release.",
+  "Both have attack, decay, sustain and release. Attack and decay go up to 20 s, release up to 30 s. The knob is finer at short times.",
+  "retrig (AMP page), for a new key pressed while another is still held: FULL (default) restarts both envelopes from zero, so every note gets its full attack. SOFT restarts them from where they are, like an analog synth (a long attack then barely shows). OFF: no new attack at all.",
   "",
   "== LFO PAGE ==",
+  "Both LFOs always run, but you only hear one if it has a depth or a cable. Otherwise the page marks it idle.",
   "rate: up to audio rate.",
   "shape: sine, triangle, saw, square, ramp.",
   "> pitch: vibrato depth in semitones.",
   "> cutoff: filter wobble depth.",
+  "lfo2 rate / lfo2 shape: the second LFO, patch bay row 6 only (no fixed depths). 0.01 to 50 hz. Shapes: sine, triangle, saw, square, ramp, S&H (random steps), RND (smooth random).",
 }
 local HELP_MAX_WIDTH = 124 -- screen is 128px wide, small margin each side
 -- the top line of the manual screen is a fixed title bar (title + position),
@@ -159,6 +194,16 @@ local retune_sounding
 -- manual: hold K1 and press K2 to open it. It then STAYS open with both
 -- hands free (so E2/E3 can scroll it) until K2 is pressed again.
 local k1_down = false
+
+-- engine status: the engine reports its server DSP load once a second
+-- (poll "neutron_cpu"). if that poll doesn't exist, or stops arriving, the
+-- engine isn't running and the screen says so -- no maiden needed.
+local dsp_load = nil      -- percent, last value from the engine
+local engine_poll = nil   -- the poll object, nil if the engine never registered it
+local last_poll_t = 0     -- util.time() of the last poll value
+local start_t = 0         -- util.time() at init, for a short grace period
+local engine_ok = true
+local status_metro = nil
 local help_visible = false
 
 ------------------------------------------------------------ parameter metadata
@@ -173,6 +218,8 @@ local PARAMS = {
   osc2_pw     = { label = "osc2 pw",     lo = 0.02,  hi = 0.98 },
   osc2_sync   = { label = "osc2 sync",   lo = 0,     hi = 1,     zones = { "OFF", "ON" } },
   drift       = { label = "drift",       lo = 0,     hi = 10,    unit = "ct" },
+  osc1_fine   = { label = "osc1 fine",   lo = -100,  hi = 100,   unit = "ct" },
+  osc2_fine   = { label = "osc2 fine",   lo = -100,  hi = 100,   unit = "ct" },
   noise_level = { label = "noise",       lo = 0,     hi = 1 },
   glide       = { label = "glide",       lo = 0,     hi = 2,     unit = "s" },
 
@@ -188,19 +235,22 @@ local PARAMS = {
   delay_mix   = { label = "delay mix",   lo = 0,     hi = 1 },
   output_level= { label = "output",      lo = 0,     hi = 1 },
 
-  amp_attack  = { label = "attack",      lo = 0.001, hi = 2,     unit = "s" },
-  amp_decay   = { label = "decay",       lo = 0.001, hi = 2,     unit = "s" },
+  amp_attack  = { label = "attack",      lo = 0.001, hi = 20,    unit = "s", scale = "log" },
+  amp_decay   = { label = "decay",       lo = 0.001, hi = 20,    unit = "s", scale = "log" },
   amp_sustain = { label = "sustain",     lo = 0,     hi = 1 },
-  amp_release = { label = "release",     lo = 0.001, hi = 4,     unit = "s" },
+  amp_release = { label = "release",     lo = 0.001, hi = 30,    unit = "s", scale = "log" },
+  retrig      = { label = "retrig",      lo = 0,     hi = 2,     zones = { "OFF", "SOFT", "FULL" } },
 
-  filt_attack = { label = "attack",      lo = 0.001, hi = 2,     unit = "s" },
-  filt_decay  = { label = "decay",       lo = 0.001, hi = 2,     unit = "s" },
+  filt_attack = { label = "attack",      lo = 0.001, hi = 20,    unit = "s", scale = "log" },
+  filt_decay  = { label = "decay",       lo = 0.001, hi = 20,    unit = "s", scale = "log" },
   filt_sustain= { label = "sustain",     lo = 0,     hi = 1 },
-  filt_release= { label = "release",     lo = 0.001, hi = 4,     unit = "s" },
+  filt_release= { label = "release",     lo = 0.001, hi = 30,    unit = "s", scale = "log" },
   filt_env_amt= { label = "env amount",  lo = -8000, hi = 8000,  unit = "hz" },
 
-  lfo_rate    = { label = "rate",        lo = 0.05,  hi = 3000,  unit = "hz", scale = "log" },
+  lfo_rate    = { label = "rate",        lo = 0.01,  hi = 3000,  unit = "hz", scale = "log" },
   lfo_shape   = { label = "shape",       lo = 0,     hi = 4,     zones = { "SIN", "TRI", "SAW", "SQR", "RMP" } },
+  lfo2_rate   = { label = "lfo2 rate",   lo = 0.01,  hi = 50,    unit = "hz", scale = "log" },
+  lfo2_shape  = { label = "lfo2 shape",  lo = 0,     hi = 6,     zones = { "SIN", "TRI", "SAW", "SQR", "RMP", "S&H", "RND" } },
   lfo_to_pitch= { label = "> pitch",     lo = 0,     hi = 12,    unit = "st" },
   lfo_to_cutoff={ label = "> cutoff",    lo = 0,     hi = 8000,  unit = "hz" },
 }
@@ -210,12 +260,13 @@ local PARAMS = {
 -- parameters are not laid out on the grid at all.
 local PAGE_PARAMS = {
   { "root", "osc1_shape", "osc2_shape", "osc_balance", "osc1_pw", "osc2_pw",
-    "osc2_sync", "drift", "noise_level", "glide" },
+    "osc2_sync", "drift", "osc1_fine", "osc2_fine", "noise_level", "glide" },
   { "cutoff", "resonance", "filter_mode", "key_track_amt" },
   { "drive", "drive_tone", "delay_time", "delay_fb", "delay_mix", "output_level" },
-  { "amp_attack", "amp_decay", "amp_sustain", "amp_release" },
+  { "amp_attack", "amp_decay", "amp_sustain", "amp_release", "retrig" },
   { "filt_attack", "filt_decay", "filt_sustain", "filt_release", "filt_env_amt" },
-  { "lfo_rate", "lfo_shape", "lfo_to_pitch", "lfo_to_cutoff" },
+  { "lfo_rate", "lfo_shape", "lfo_to_pitch", "lfo_to_cutoff", "lfo2_rate", "lfo2_shape" },
+  {}, -- PATCH page: drawn and edited by its own code, not a param list
 }
 
 local function page_focus_list(p) return PAGE_PARAMS[p] end
@@ -229,6 +280,7 @@ local val = {
   osc1_level = 0.6, osc2_level = 0.6, osc_balance = 0.5,
   osc1_pw = 0.5, osc2_pw = 0.5, osc2_sync = 0,
   drift = 3, -- cents of slow analog-style pitch wander; 0 = perfectly stable
+  osc1_fine = 0, osc2_fine = 0, -- fine tune in cents (e.g. osc2 +7 for a classic detune)
   noise_level = 0, glide = 0,
 
   cutoff = 1500, resonance = 0.2, filter_mode = 0, key_track_amt = 0,
@@ -236,10 +288,12 @@ local val = {
   drive = 0, drive_tone = 0.7, delay_time = 0.3, delay_fb = 0.2, delay_mix = 0, output_level = 0.7,
 
   amp_attack = 0.01, amp_decay = 0.15, amp_sustain = 0.8, amp_release = 0.2,
+  retrig = 2, -- FULL: every new key restarts the envelopes from zero, even legato
 
   filt_attack = 0.01, filt_decay = 0.2, filt_sustain = 0, filt_release = 0.2, filt_env_amt = 0,
 
   lfo_rate = 2, lfo_shape = 0, lfo_to_pitch = 0, lfo_to_cutoff = 0,
+  lfo2_rate = 0.5, lfo2_shape = 0,
 }
 
 ------------------------------------------------------------ setters (val -> engine)
@@ -294,6 +348,8 @@ local function set_amp_attack(v) val.amp_attack = v; engine.ampAttack(v) end
 local function set_amp_decay(v) val.amp_decay = v; engine.ampDecay(v) end
 local function set_amp_sustain(v) val.amp_sustain = v; engine.ampSustain(v) end
 local function set_amp_release(v) val.amp_release = v; engine.ampRelease(v) end
+-- Lua-only: decides whether a new key press also sends engine.retrig
+local function set_retrig(v) val.retrig = v end
 
 local function set_filt_attack(v) val.filt_attack = v; engine.filterAttack(v) end
 local function set_filt_decay(v) val.filt_decay = v; engine.filterDecay(v) end
@@ -303,6 +359,12 @@ local function set_filt_env_amt(v) val.filt_env_amt = v; engine.filterEnvAmount(
 
 local function set_lfo_rate(v) val.lfo_rate = v; engine.lfoRate(v) end
 local function set_lfo_shape(v) val.lfo_shape = v; engine.lfoShape(v) end
+local function set_lfo2_rate(v) val.lfo2_rate = v; engine.lfo2Rate(v) end
+local function set_lfo2_shape(v) val.lfo2_shape = v; engine.lfo2Shape(v) end
+-- fine tune is applied in the script when each note's hz is computed, and
+-- sounding notes are retuned at once (retune_sounding is declared above)
+local function set_osc1_fine(v) val.osc1_fine = v; if retune_sounding then retune_sounding() end end
+local function set_osc2_fine(v) val.osc2_fine = v; if retune_sounding then retune_sounding() end end
 local function set_lfo_to_pitch(v) val.lfo_to_pitch = v; engine.lfoToPitch(v) end
 local function set_lfo_to_cutoff(v) val.lfo_to_cutoff = v; engine.lfoToCutoff(v) end
 
@@ -320,10 +382,13 @@ local SET = {
   delay_mix = set_delay_mix, output_level = set_output_level,
   amp_attack = set_amp_attack, amp_decay = set_amp_decay,
   amp_sustain = set_amp_sustain, amp_release = set_amp_release,
+  retrig = set_retrig,
   filt_attack = set_filt_attack, filt_decay = set_filt_decay,
   filt_sustain = set_filt_sustain, filt_release = set_filt_release,
   filt_env_amt = set_filt_env_amt,
   lfo_rate = set_lfo_rate, lfo_shape = set_lfo_shape,
+  lfo2_rate = set_lfo2_rate, lfo2_shape = set_lfo2_shape,
+  osc1_fine = set_osc1_fine, osc2_fine = set_osc2_fine,
   lfo_to_pitch = set_lfo_to_pitch, lfo_to_cutoff = set_lfo_to_cutoff,
 }
 
@@ -414,7 +479,8 @@ end
 local function note_on_voice(voice, note)
   -- NOTE: no velocity/level argument here on purpose -- level is governed
   -- exclusively by oscLevel/osc_balance. See the engine file header for why.
-  local hz = note_to_hz(note)
+  local fine = (voice == 1) and val.osc1_fine or val.osc2_fine
+  local hz = note_to_hz(note) * (2 ^ (fine / 1200))
   engine.noteOn(voice, hz)
   -- filter key tracking follows whichever note was most recently played,
   -- regardless of which voice -- see engine file header.
@@ -463,6 +529,8 @@ local function unison_press(x)
   unison_held_x = x
   note_on_voice(1, key_to_note(x, 1))
   note_on_voice(2, key_to_note(x, 2))
+  if val.retrig == 1 then engine.retrig(1); engine.retrig(2)
+  elseif val.retrig == 2 then engine.retrigFull(1); engine.retrigFull(2) end
 end
 
 local function unison_release(x)
@@ -489,6 +557,11 @@ local function row_press(row, x)
   end
   row_held_x[row] = x
   note_on_voice(voice, key_to_note(x, voice))
+  -- a NEW key restarts the envelopes (from their current level), so a
+  -- legato key change gets a proper attack. in-place octave/root retunes
+  -- (retune_sounding) deliberately don't do this.
+  if val.retrig == 1 then engine.retrig(voice)          -- SOFT: from current level
+  elseif val.retrig == 2 then engine.retrigFull(voice) end -- FULL: from zero
 end
 
 -- z==0 (release): in HOLD mode this does nothing -- only a second press on
@@ -531,6 +604,97 @@ local function panic()
   ensure_anim()
 end
 
+------------------------------------------------------------ patch matrix
+-- grid rows 1-6 = sources, columns 1-15 = destinations. a lit cell is a
+-- cable; each cable has its own amount (-1..+1), edited on the PATCH page.
+-- order matches the engine's matrix (see Engine_Neutron.sc header).
+
+local SRC_NAMES = { "LFO", "FILT ENV", "AMP ENV", "OSC1", "OSC2", "LFO2" }
+local DST_NAMES = { "osc1 pitch", "osc2 pitch", "osc1 shape", "osc2 shape",
+  "osc1 pw", "osc2 pw", "osc mix", "cutoff", "resonance", "drive",
+  "dly time", "dly fdbk", "lfo rate", "vca", "noise lvl" }
+local PATCH_DEFAULT_AMT = 0.5
+local patch = {} -- patch[src][dst] = amount, present only for existing cables
+for i = 1, 6 do patch[i] = {} end
+local patch_sel = nil -- { src, dst } of the selected cable, or nil
+
+local function patch_list() -- existing cables, in grid reading order
+  local out = {}
+  for si = 1, 6 do
+    for di = 1, 15 do
+      if patch[si][di] ~= nil then table.insert(out, { si, di }) end
+    end
+  end
+  return out
+end
+
+-- the amount you set is squared (keeping its sign) before it reaches the
+-- engine: fine control near zero for subtle modulation (amount 0.10 ->
+-- 1% depth, e.g. +-12 cents on pitch), still full range at +-1.
+local function patch_effective(a) return a * math.abs(a) end
+local function patch_send(si, di) engine.patch(si - 1, di - 1, patch_effective(patch[si][di] or 0)) end
+
+-- human-readable depth of a cable, for destinations where it means something
+local function patch_depth_text(di, a)
+  local e = math.abs(patch_effective(a))
+  if di == 1 or di == 2 then -- pitch: full scale is +-12 semitones
+    local cents = e * 1200
+    if cents < 100 then return string.format("+-%dct", math.floor(cents + 0.5)) end
+    return string.format("+-%.1fst", cents / 100)
+  elseif di == 8 then        -- cutoff: full scale is +-4 octaves
+    return string.format("+-%.1foct", e * 4)
+  end
+  return nil
+end
+
+local function patch_is_sel(si, di)
+  return patch_sel ~= nil and patch_sel[1] == si and patch_sel[2] == di
+end
+
+-- grid press on the matrix: empty cell -> new cable (selected); a cable
+-- that isn't selected -> select it; the selected cable -> remove it.
+-- always jumps the screen to the PATCH page so you see what you touched.
+local function patch_press(si, di)
+  if patch[si][di] == nil then
+    patch[si][di] = PATCH_DEFAULT_AMT
+    patch_send(si, di)
+    patch_sel = { si, di }
+  elseif patch_is_sel(si, di) then
+    patch[si][di] = nil
+    patch_send(si, di)
+    patch_sel = patch_list()[1]
+  else
+    patch_sel = { si, di }
+  end
+  page = PATCH_PAGE
+  focus_key = nil
+end
+
+local function patch_cycle(dir)
+  local l = patch_list()
+  if #l == 0 then patch_sel = nil; return end
+  local idx = 0
+  for i, c in ipairs(l) do
+    if patch_sel and c[1] == patch_sel[1] and c[2] == patch_sel[2] then idx = i end
+  end
+  idx = util.clamp(idx + dir, 1, #l)
+  patch_sel = l[idx]
+end
+
+local function patch_adjust(delta)
+  if not patch_sel then return end
+  local si, di = patch_sel[1], patch_sel[2]
+  local v = util.clamp(patch[si][di] + delta, -1, 1)
+  patch[si][di] = math.floor(v * 100 + 0.5) / 100
+  patch_send(si, di)
+end
+
+local function row_patched(si)
+  for di = 1, 15 do if patch[si][di] ~= nil then return true end end
+  return false
+end
+local function lfo_patched() return row_patched(1) end
+
 ------------------------------------------------------------ help text wrapping (measured, not guessed)
 
 -- greedily packs words onto a line as long as the MEASURED pixel width
@@ -551,6 +715,12 @@ local function wrap_text_line(text, max_width)
   end
   if cur ~= "" then table.insert(out, cur) end
   return out
+end
+
+local function text_width(str)
+  local ok, w = pcall(screen.text_extents, str)
+  if ok and type(w) == "number" then return w end
+  return #str * 5
 end
 
 local function rebuild_help_lines()
@@ -636,9 +806,8 @@ local function draw_filter_curve(x0, y0, w, h, mode, cutoff_t, res)
 end
 
 ------------------------------------------------------------ grid
--- deliberately minimal: two independent keyboards + hold + panic + per-
--- oscillator octave. rows 1-6 cols 1-15 are reserved (dark) for a future
--- virtual patch bay -- parameter editing lives entirely on the screen now.
+-- two keyboards (rows 7-8), the button column (col 16) and the patch bay
+-- (rows 1-6, cols 1-15). parameter editing lives on the screen.
 
 function grid_redraw()
   g:all(0)
@@ -650,6 +819,18 @@ function grid_redraw()
   g:led(16, 5, 6)                          -- panic
   g:led(16, 6, hold and 15 or 4)           -- hold
   g:led(16, 7, unison and 15 or 4)         -- UNISON (lit) / PARA (dim)
+
+  -- patch bay, rows 1-6 x cols 1-15: empty cells faintly lit so the area
+  -- is visible, cables brighter with their amount, selected cable full.
+  for si = 1, 6 do
+    for di = 1, 15 do
+      local a = patch[si][di]
+      local lvl = 1
+      if a ~= nil then lvl = 4 + math.floor(math.abs(a) * 7 + 0.5) end
+      if patch_is_sel(si, di) then lvl = 15 end
+      g:led(di, si, lvl)
+    end
+  end
 
   -- each row is its own keyboard: active key blinks gently while HOLD is on,
   -- so a sustaining drone still looks different from a normal held note.
@@ -707,8 +888,9 @@ local function grid_key(x, y, z)
     end
   elseif (y == 7 or y == 8) and x <= 15 then
     if z == 1 then row_press(y, x) else row_release(y, x) end
+  elseif y <= 6 and x <= 15 then
+    if z == 1 then patch_press(y, x); redraw() end
   end
-  -- rows 1-6, cols 1-15: reserved, intentionally does nothing yet
   grid_redraw()
 end
 
@@ -719,8 +901,31 @@ function init()
     g.key = grid_key
   end
   push_all_params()
+  engine.patchClear(0) -- engine and script start from the same empty patch
   focus_key = page_focus_list(page)[1]
   rebuild_help_lines()
+
+  start_t = util.time()
+  last_poll_t = start_t
+  engine_poll = poll.set("neutron_cpu", function(v)
+    dsp_load = v
+    last_poll_t = util.time()
+  end)
+  if engine_poll then
+    engine_poll.time = 1
+    engine_poll:start()
+  end
+  -- once a second: is the engine still talking? (4 s grace after loading)
+  status_metro = metro.init(function()
+    local now = util.time()
+    local ok = engine_poll ~= nil and (now - last_poll_t) < 3.5
+    if now - start_t < 4 then ok = true end
+    local changed = ok ~= engine_ok
+    engine_ok = ok
+    if changed or page == PATCH_PAGE then redraw() end
+  end, 1)
+  status_metro:start()
+
   grid_redraw()
   redraw()
 end
@@ -737,6 +942,23 @@ function enc(n, d)
       help_scroll = util.clamp(help_scroll + step, 0, max_scroll)
       redraw()
     end
+    return
+  end
+  if k1_down and (n == 2 or n == 3) then
+    -- hold K1: E2 = osc1 octave, E3 = osc2 octave (same as the grid's
+    -- col 16 buttons; sounding notes move with it)
+    local v = n - 1
+    octave[v] = util.clamp(octave[v] + (d > 0 and 1 or -1), -2, 2)
+    retune_sounding()
+    redraw()
+    grid_redraw()
+    return
+  end
+  if page == PATCH_PAGE and (n == 2 or n == 3) then
+    -- E2 picks a cable, E3 sets its amount (0.01 per click)
+    if n == 2 then patch_cycle(d > 0 and 1 or -1) else patch_adjust(d * 0.01) end
+    redraw()
+    grid_redraw()
     return
   end
   if n == 1 then
@@ -785,6 +1007,24 @@ function key(n, z)
   grid_redraw()
 end
 
+-- drawn over every page (except the manual) when the engine isn't responding
+local function draw_engine_warning()
+  if engine_ok then return end
+  screen.level(0)
+  screen.rect(6, 24, 116, 32)
+  screen.fill()
+  screen.level(15)
+  screen.rect(6.5, 24.5, 115, 31)
+  screen.stroke()
+  screen.move(64, 34)
+  screen.text_center("NO SOUND ENGINE")
+  screen.level(10)
+  screen.move(64, 43)
+  screen.text_center("restart norns:")
+  screen.move(64, 51)
+  screen.text_center("SYSTEM > RESTART")
+end
+
 function redraw()
   screen.clear()
 
@@ -811,37 +1051,139 @@ function redraw()
     return
   end
 
-  -- tab bar: all six pages visible at once, current one highlighted with an
-  -- underline, so it's obvious at a glance that there's more to flip to.
-  local tx = 0
+  -- top bar: a solid white strip with dark text (the look of the early
+  -- versions), every page visible as a tab, the current one inverted (dark
+  -- block, white text). tab spacing is computed from MEASURED text widths.
+  screen.level(15)
+  screen.rect(0, 0, 128, 10)
+  screen.fill()
+  local widths, total = {}, 0
   for i, label in ipairs(PAGE_TABS) do
-    screen.level(i == page and 15 or 3)
-    screen.move(tx, 7)
-    screen.text(label)
+    widths[i] = text_width(label)
+    total = total + widths[i]
+  end
+  -- if the real font is wider than expected and the tabs wouldn't fit,
+  -- fall back to one-letter tabs rather than running off the edge
+  local tabs = PAGE_TABS
+  if total + #tabs * 2 > 128 then
+    tabs = { "O", "F", "X", "A", "E", "L", "P" }
+    total = 0
+    for i, label in ipairs(tabs) do widths[i] = text_width(label); total = total + widths[i] end
+  end
+  local gap = math.max(0, math.floor((128 - total) / #tabs))
+  local tx = math.floor(gap / 2)
+  for i, label in ipairs(tabs) do
     if i == page then
-      screen.move(tx, 9)
-      screen.line_rel(#label * 6, 0)
-      screen.stroke()
+      screen.level(0)
+      screen.rect(tx - math.floor(gap / 2), 0, widths[i] + gap, 10)
+      screen.fill()
+      screen.level(15)
+    else
+      screen.level(0)
     end
-    tx = tx + 21
+    screen.move(tx, 8)
+    screen.text(label)
+    tx = tx + widths[i] + gap
   end
 
-  -- status line: short and all at full brightness -- root note name, each
-  -- oscillator's octave for reference, and HOLD when active.
+  -- status line: root note, each oscillator's octave, HLD, a small
+  -- breathing dot while notes sound, and the keyboard mode (UNI / PARA).
   screen.level(15)
-  screen.move(0, 19)
+  screen.move(0, 18)
   screen.text(PARAMS.root.zones[val.root + 1])
-  screen.move(20, 19)
+  screen.move(20, 18)
   screen.text("1:" .. (octave[1] >= 0 and "+" or "") .. octave[1])
-  screen.move(50, 19)
+  screen.move(50, 18)
   screen.text("2:" .. (octave[2] >= 0 and "+" or "") .. octave[2])
   if hold then
-    screen.move(80, 19)
+    screen.move(80, 18)
     screen.text("HLD")
   end
-  -- keyboard mode, always shown, right-aligned
-  screen.move(128, 19)
+  if anim.on then
+    local r = 1 + (math.sin(anim.phase * 0.3) + 1) * 0.6
+    screen.circle(101, 15, r)
+    screen.fill()
+  end
+  screen.move(128, 18)
   screen.text_right(unison and "UNI" or "PARA")
+
+  if page == PATCH_PAGE then
+    -- mini map of the grid's patch bay: 15 columns x 6 rows, a filled
+    -- square per cable (brighter = bigger amount), the selected one at full
+    -- brightness with tick marks showing its row and column.
+    local cw, ch, x0, y0 = 4, 4, 3, 23
+    for si = 1, 6 do
+      for di = 1, 15 do
+        local a = patch[si][di]
+        local x, y = x0 + (di - 1) * cw, y0 + (si - 1) * ch
+        if patch_is_sel(si, di) then
+          screen.level(15)
+          screen.rect(x, y, cw - 1, ch - 1)
+          screen.fill()
+        elseif a ~= nil then
+          screen.level(3 + math.floor(math.abs(a) * 8 + 0.5))
+          screen.rect(x, y, cw - 1, ch - 1)
+          screen.fill()
+        else
+          screen.level(2)
+          screen.rect(x + 1, y + 1, 1, 1)
+          screen.fill()
+        end
+      end
+    end
+    local cables = patch_list()
+    if patch_sel then
+      screen.level(15)
+      screen.rect(0, y0 + (patch_sel[1] - 1) * ch, 2, ch - 1)       -- row tick
+      screen.fill()
+      screen.rect(x0 + (patch_sel[2] - 1) * cw, y0 - 3, cw - 1, 2) -- column tick
+      screen.fill()
+    end
+    screen.level(10)
+    screen.move(68, 26)
+    screen.text(#cables .. (#cables == 1 and " cable" or " cables"))
+    screen.level(dsp_load and dsp_load > 75 and 15 or 6)
+    screen.move(68, 33)
+    screen.text("dsp " .. (dsp_load and string.format("%d%%", math.floor(dsp_load + 0.5)) or "--"))
+    screen.level(4)
+    screen.move(68, 40)
+    screen.text("E2 pick")
+    screen.move(68, 47)
+    local depth = patch_sel and patch_depth_text(patch_sel[2], patch[patch_sel[1]][patch_sel[2]])
+    if depth then
+      screen.level(15)
+      screen.text(depth)
+    else
+      screen.text("E3 amt")
+    end
+    if patch_sel then
+      local si, di = patch_sel[1], patch_sel[2]
+      local a = patch[si][di]
+      screen.level(15)
+      screen.move(0, 55)
+      screen.text(SRC_NAMES[si] .. " > " .. DST_NAMES[di])
+      screen.move(0, 63)
+      screen.text(string.format("%+.2f", a))
+      -- bipolar amount bar: grows right of center for +, left for -
+      local cx, half = 84, 42
+      screen.level(3)
+      screen.rect(cx - half, 59, half * 2, 3)
+      screen.fill()
+      screen.level(15)
+      local w = math.floor(math.abs(a) * half + 0.5)
+      screen.rect(a >= 0 and cx or (cx - w), 58, math.max(1, w), 5)
+      screen.fill()
+    else
+      screen.level(6)
+      screen.move(0, 55)
+      screen.text("press a grid key in")
+      screen.move(0, 63)
+      screen.text("rows 1-6 to patch")
+    end
+    draw_engine_warning()
+    screen.update()
+    return
+  end
 
   -- focused parameter list for this page -- scrolls automatically if the
   -- page has more entries than fit on screen (max 6 rows at this spacing),
@@ -857,11 +1199,17 @@ function redraw()
     scroll = focus_idx - 1
     if scroll > #list - MAX_VISIBLE then scroll = #list - MAX_VISIBLE end
     if scroll < 0 then scroll = 0 end
-    -- small "i/N" position indicator, top-right, only shown when scrolling
-    -- is actually possible -- a short reminder that there's more below/above.
-    screen.level(5)
-    screen.move(128, 7)
-    screen.text_right(focus_idx .. "/" .. #list)
+    -- thin scrollbar on the right edge (the top bar is white now, so no
+    -- text counter up there): dim track, bright thumb.
+    local top, h = 21, 42
+    screen.level(2)
+    screen.rect(126, top, 2, h)
+    screen.fill()
+    local th = math.max(4, math.floor(h * MAX_VISIBLE / #list))
+    local ty = top + math.floor((h - th) * scroll / (#list - MAX_VISIBLE))
+    screen.level(15)
+    screen.rect(126, ty, 2, th)
+    screen.fill()
   end
 
   for i = 1 + scroll, math.min(#list, scroll + MAX_VISIBLE) do
@@ -878,7 +1226,10 @@ function redraw()
     if p.zones then
       vtext = p.zones[val[key] + 1] or "?"
     elseif p.unit == "hz" then
-      vtext = string.format("%.0f%s", val[key], p.unit)
+      -- decimals where they matter: slow LFO rates used to show as "0hz"/"1hz"
+      local v = val[key]
+      local fmt = (v < 10 and "%.2f%s") or (v < 100 and "%.1f%s") or "%.0f%s"
+      vtext = string.format(fmt, v, p.unit)
     else
       vtext = string.format("%.2f%s", val[key], p.unit or "")
     end
@@ -893,5 +1244,20 @@ function redraw()
     end
   end
 
+  -- the LFOs always run, but an LFO with no depth and no cable can't be
+  -- heard: mark it "idle" next to its rate, instead of looking broken.
+  if page == 6 then
+    screen.level(4)
+    if val.lfo_to_pitch == 0 and val.lfo_to_cutoff == 0 and not lfo_patched() then
+      screen.move(94, 25)
+      screen.text("idle")
+    end
+    if not row_patched(6) then
+      screen.move(94, 25 + 4 * 7)
+      screen.text("idle")
+    end
+  end
+
+  draw_engine_warning()
   screen.update()
 end
