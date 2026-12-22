@@ -1,69 +1,50 @@
-// Engine_Neutron: a Behringer Neutron-inspired paraphonic engine
-// two oscillators (independent freq/shape/pulse-width/level, LFO pitch mod,
-// ADSR amp, hard sync of osc2 to osc1), a shared noise generator, one shared
-// state-variable-style filter with its own ADSR, LFO depth, key tracking and
-// near-self-oscillating resonance, overdrive with a tone control, a feedback
-// delay, and a 6 x 15 patch bay (see PATCH CABLES below).
+// Engine_Neutron v2: a Behringer Neutron-inspired engine with the real
+// Neutron's 56-jack patch bay (32 inputs, 24 outputs, numbered as on the
+// hardware panel, 45-100).
 //
-// IMPORTANT: noteOn/noteOff ONLY ever touch \freq and \gate. Oscillator
-// level is set EXCLUSIVELY by the oscLevel command and must never be part
-// of noteOn -- an earlier version set \level from a hard-coded "velocity"
-// argument on every noteOn, which silently overwrote whatever level/balance
-// had been dialed in the instant any note played. That was a real, confirmed
-// bug (not a perception issue) and is why it's called out here explicitly.
+// HOW PATCHING WORKS HERE
+// Every OUTPUT jack is an audio bus that its module always writes. Every
+// INPUT jack is a pair of synth arguments: which bus it reads, and an amount.
+// A cable = pointing an input at an output's bus (command "jack"). Removing
+// it points the input back at its NORMAL (the default connection the real
+// synth has without cables) or at a silent bus. So cables cost nothing extra.
+// Inputs read with InFeedback: a patch that goes "backwards" in the signal
+// flow arrives one control block (~1.3 ms) late, which is harmless.
+// The four audio-path inputs (VCF IN, OD IN, VCA IN, DELAY IN) and VCA CV,
+// E.GATE 1/2 and S&H CLOCK switch between an internal zero-latency normal
+// and the patched signal, so the unpatched synth sounds exactly as before.
 //
-// ENVELOPES: attack uses a gentle curve (-1, close to an analog RC charge)
-// instead of SC's default -4 -- the default measured 89% of full level at
-// HALF the attack time, so a 2 s attack felt like a fast one. Decay and
-// release keep the exponential -4 curve. "retrig" restarts an envelope's
-// attack (from its current level, like an analog ADSR) when a new key is
-// played legato, by dropping the gate for exactly one control block.
-// "retrigFull" restarts from ZERO instead: 6 ms forced fade, then a fresh
-// attack; per-voice tokens make sure a key released inside that 7 ms window
-// can never be reopened by the delayed callback.
+// NORMALS (what an input gets with no cable):
+//   VCF IN = OSC MIX, OD IN = VCF 1, VCA IN = OVERDRIVE, DELAY IN = VCA,
+//   VCA CV = fully open, FREQ MOD = LFO (scaled by mod depth),
+//   E.GATE 1/2 = keyboard gates, S&H IN = NOISE, S&H CLOCK = S&H rate.
 //
-// PATCH CABLES: sources write to srcBus (LFO, filter env, amp env, raw
-// osc1, raw osc2, LFO2 -- a second, patch-only LFO with S&H and smooth
-// random shapes, which took the old noise row). Each patched cable is its OWN tiny synth (read source,
-// scale by amount, add onto the destination's bus), created when the cable
-// is patched and freed when it's removed -- so an unpatched engine costs
-// about what v0.9 did, and each cable adds only a handful of operations.
-// (v1.0 ran a fixed 90-cable matrix of 216 audio-rate UGens all the time,
-// even with nothing patched -- light on a desktop, and the most likely
-// reason v1.0 went silent on norns' small CPU.) Destination synths read
-// their bus with InFeedback: one control block (~1.3 ms) of latency, which
-// is irrelevant for modulation and still FM-like for osc -> pitch; with no
-// cable on a destination, InFeedback reads exactly 0.
-// Only 4 destinations run at AUDIO rate (osc1 pitch, osc2 pitch, cutoff,
-// vca -- the ones where audio-rate FM/AM matters). The other 11 run at
-// CONTROL rate on control buses, which keeps the synths' shape/resonance/
-// drive math at control rate exactly like v0.9. Control buses keep their
-// last value when nothing writes them, so removing the last cable on a
-// destination explicitly zeroes it, and all of them are zeroed at startup.
-// destinations (0-based):
-//   0 osc1 pitch  1 osc2 pitch  2 osc1 shape  3 osc2 shape  4 osc1 pw
-//   5 osc2 pw     6 osc mix     7 cutoff      8 resonance   9 drive
-//  10 delay time 11 delay fb   12 lfo rate   13 vca        14 noise level
-// full-scale (amount 1) depths: pitch +-12 st, shape +-full morph, pw +-0.48,
-// mix full crossfade, cutoff +-4 oct, res +-0.5, drive +-1, delay time
-// +-2 oct, delay fb +-0.5, lfo rate +-4 oct, vca 0..2x, noise +-0.5.
+// Honest differences from the hardware:
+//  - ENV 1 (the amp envelope) runs once PER OSCILLATOR, before the filter,
+//    so the two keyboards stay independent in PARA mode. The VCA is
+//    therefore normalled fully open; patch ENV 1 into VCA CV for the real
+//    single-VCA behaviour (it then shapes the whole sound a second time).
+//  - VCF 2 gives the complementary response: LP -> HP, HP -> LP, BP -> notch.
+//    (The manual describes VCF 2 as mode-dependent; this mapping is our
+//    assumption.)
+//  - ASSIGN outputs our second LFO (LFO2); the hardware's ASSIGN is a MIDI
+//    source (CC, velocity...) we don't have.
+//  - signal scaling: an amount of 1 means full scale: pitch +-12 semitones,
+//    shape full morph, pw +-0.48, resonance +-0.5, delay time +-2 octaves,
+//    LFO rate +-4 octaves, LFO shape full; FREQ MOD is scaled by mod depth
+//    (octaves); VCA CV, gates and utilities take signals as they come.
 //
-// A few deliberate, honest compromises vs the real hardware:
-//  - hard sync (osc2 -> osc1) replaces osc2's whole shape blend with a
-//    dedicated synced sawtooth while active.
-//  - the LFO is audio-rate and reaches 3 kHz, not the real unit's 10 kHz.
-//  - "self-oscillating" filter: a noise seed is mixed into the filter's
-//    input with its amplitude raised by resonance on a steep curve (res^5).
-//    SC's RLPF/BPF/RHPF are amplitude-normalized (measured ~0.7x gain at any
-//    Q), so they never ring up on their own; scaling the seed is what makes
-//    the filter audibly "sing" near max resonance. Measured, not assumed.
+// Also kept from v1: analog-style drift and shaped sine, slow-rate
+// phase-resettable LFOs, BBD-style delay, a singing filter at max resonance,
+// hard sync, SOFT/FULL retrig. noteOn/noteOff only ever touch freq and gate
+// (an early version overwrote oscillator level on every note -- a real bug).
 
 Engine_Neutron : CroneEngine {
 
-	var oscBus, lfoBus, oscSyncBus, syncDummyBus, srcBus, modBus, modBusK;
-	var lfoSynth, lfo2Synth, osc1, osc2, noiseSynth, fxSynth;
-	var cables; // (src * 15 + dst) -> cable Synth, only for patched cables
-	var tokens; // per voice (1, 2) and filter env (0): invalidates pending full-retrig callbacks
+	var outBus, zeroBus, oscSyncBus, syncDummyBus;
+	var lfoSynth, lfo2Synth, utilSynth, osc1, osc2, noiseSynth, fxSynth;
+	var inputTable, tokens;
+	var modVals, modFunc; // live modulated values, for the script's screen
 
 	*new { arg context, doneCallback;
 		^super.new(context, doneCallback);
@@ -71,214 +52,293 @@ Engine_Neutron : CroneEngine {
 
 	alloc {
 		var s = context.server;
-		oscBus = Bus.audio(s, 1);
-		lfoBus = Bus.audio(s, 1);
+		var ob;
+		outBus = Bus.audio(s, 24);   // output jacks 77-100 -> index 0-23
+		zeroBus = Bus.audio(s, 1);   // never written: what an unpatched input reads
 		oscSyncBus = Bus.audio(s, 1);
 		syncDummyBus = Bus.audio(s, 1);
-		srcBus = Bus.audio(s, 6);   // 0 lfo, 1 filter env, 2 amp env, 3 osc1 raw, 4 osc2 raw, 5 lfo2
-		modBus = Bus.audio(s, 15);  // audio-rate destinations (0, 1, 7, 13 used)
-		modBusK = Bus.control(s, 15); // control-rate destinations (the rest)
-		15.do({ arg i; s.sendMsg(\c_set, modBusK.index + i, 0) }); // no stale values
-		cables = Dictionary.new;
 		tokens = [0, 0, 0];
+		ob = { arg jack; outBus.index + (jack - 77) }; // bus of an output jack
 
-		SynthDef(\neutron_lfo, { arg out=0, rate=2, shape=0, srcOut=0, rateMod=0;
-			var sinT, triT, sawT, sqT, rampT, w0, w1, w2, w3, w4, sig;
-			rate = (rate * (2 ** (In.kr(rateMod, 1) * 4))).clip(0.01, 3000);
-			sinT = SinOsc.ar(rate);
-			triT = LFTri.ar(rate);
-			sawT = LFSaw.ar(rate);
-			sqT = (LFPulse.ar(rate, 0, 0.5) * 2) - 1;
-			rampT = LFSaw.ar(rate).neg; // reverse sawtooth
-			shape = shape.clip(0, 4);
-			w0 = (1 - (shape - 0).abs).clip(0, 1);
-			w1 = (1 - (shape - 1).abs).clip(0, 1);
-			w2 = (1 - (shape - 2).abs).clip(0, 1);
-			w3 = (1 - (shape - 3).abs).clip(0, 1);
-			w4 = (1 - (shape - 4).abs).clip(0, 1);
-			sig = (sinT * w0) + (triT * w1) + (sawT * w2) + (sqT * w3) + (rampT * w4);
+		// LFO (jacks: out 89 LFO, 90 LFO UNI; in 65 RATE, 66 SHAPE, 67 TRIG).
+		// one phase counter, so tempo sync and LFO TRIG restart it on the beat.
+		SynthDef(\neutron_lfo, { arg out=0, uniOut=0, rate=2, shape=0, t_reset=0,
+				rateIn=0, rateAmt=0, shapeIn=0, shapeAmt=0, trigIn=0, trigAmt=0;
+			var ph, sinT, triT, sawT, sqT, rampT, w, sig, shp, trig;
+			rate = (rate * (2 ** (A2K.kr(InFeedback.ar(rateIn, 1)) * rateAmt * 4))).clip(0.001, 3000);
+			shp = (shape + (A2K.kr(InFeedback.ar(shapeIn, 1)) * shapeAmt * 4)).clip(0, 4);
+			trig = InFeedback.ar(trigIn, 1) * trigAmt;
+			ph = Phasor.ar(t_reset + trig, rate / SampleRate.ir, 0, 1);
+			sinT = (ph * 2pi).sin;
+			triT = (4 * (ph - 0.5).abs) - 1;
+			sawT = (ph * 2) - 1;
+			sqT = ((ph < 0.5) * 2) - 1;
+			rampT = 1 - (ph * 2);
+			w = Array.fill(5, { arg i; (1 - (shp - i).abs).clip(0, 1) });
+			sig = (sinT * w[0]) + (triT * w[1]) + (sawT * w[2]) + (sqT * w[3]) + (rampT * w[4]);
 			Out.ar(out, sig);
-			Out.ar(srcOut, sig);
+			Out.ar(uniOut, (sig * 0.5) + 0.5);
+			SendReply.kr(Impulse.kr(15), '/neutron_mod', [rate, shp], 0);
 		}).add;
 
+		// LFO2, comes out of the ASSIGN jack (100). control rate, 0.001-50 hz,
+		// 7 shapes: sine, triangle, saw, square, ramp, S&H, smooth random.
+		SynthDef(\neutron_lfo2, { arg out=0, rate=0.5, shape=0, t_reset=0;
+			var r = rate.clip(0.001, 50);
+			var sh = shape.clip(0, 6);
+			var ph = Phasor.kr(t_reset, r / ControlRate.ir, 0, 1);
+			var wrapped = (HPZ1.kr(ph) < 0) + t_reset;
+			var sigs = [(ph * 2pi).sin, (4 * (ph - 0.5).abs) - 1, (ph * 2) - 1,
+				((ph < 0.5) * 2) - 1, 1 - (ph * 2),
+				Latch.kr(WhiteNoise.kr(1), wrapped), LFNoise2.kr(r)];
+			var sig = Mix.fill(7, { arg i; sigs[i] * (1 - (sh - i).abs).clip(0, 1) });
+			Out.ar(out, K2A.ar(sig));
+		}).add;
+
+		// utilities: INVERT, MULT, ATT 1/2, SLEW, SUM 1/2, S&H -- one synth.
+		SynthDef(\neutron_util, { arg invOut=0, mult1Out=0, mult2Out=0, att1Out=0, att2Out=0,
+				slewOut=0, sum1Out=0, sum2Out=0, shOut=0,
+				invIn=0, invAmt=0, multIn=0, multAmt=0, att1In=0, att1Amt=0,
+				att1CvIn=0, att1CvAmt=0, att2In=0, att2Amt=0, slewIn=0, slewAmt=0,
+				s1aIn=0, s1aAmt=0, s1bIn=0, s1bAmt=0, s2aIn=0, s2aAmt=0, s2bIn=0, s2bAmt=0,
+				shSrcIn=0, shSrcAmt=0, shClkIn=0, shClkAmt=0, shClkP=0,
+				att1=1, att2=1, slewTime=0.5, shRate=4, shGlide=0;
+			var rd = { arg b, a; InFeedback.ar(b, 1) * a };
+			var multSig = rd.(multIn, multAmt);
+			var g1 = (Lag.kr(att1, 0.02) + (A2K.kr(rd.(att1CvIn, att1CvAmt)))).clip(0, 1);
+			var clock, held;
+			Out.ar(invOut, rd.(invIn, invAmt).neg);
+			Out.ar(mult1Out, multSig);
+			Out.ar(mult2Out, multSig);
+			Out.ar(att1Out, rd.(att1In, att1Amt) * g1);
+			Out.ar(att2Out, rd.(att2In, att2Amt) * Lag.kr(att2, 0.02));
+			Out.ar(slewOut, Lag.ar(rd.(slewIn, slewAmt), slewTime.clip(0.001, 20)));
+			Out.ar(sum1Out, rd.(s1aIn, s1aAmt) + rd.(s1bIn, s1bAmt));
+			Out.ar(sum2Out, rd.(s2aIn, s2aAmt) + rd.(s2bIn, s2bAmt));
+			clock = Select.kr(shClkP, [Impulse.kr(shRate.clip(0.01, 200)),
+				A2K.kr(rd.(shClkIn, shClkAmt))]);
+			held = Latch.kr(A2K.kr(rd.(shSrcIn, shSrcAmt)), clock);
+			Out.ar(shOut, K2A.ar(Lag.kr(held, shGlide.clip(0, 5))));
+			SendReply.kr(Impulse.kr(15), '/neutron_mod', [g1], 2);
+		}).add;
+
+		// one oscillator with its own amp envelope (ENV 1). writes: OSC 1/2
+		// (raw), its enveloped signal into OSC MIX, ENV 1 and MIDI GATE (both
+		// oscillators share those two buses: osc2 writes the max of the two).
+		// inputs: own pitch, OSC1+2 pitch, SHAPE, PW, E.GATE 1.
 		SynthDef(\neutron_osc, { arg out=0, lfoIn=0, freq=220, gate=0, shape=0, level=0.2,
 				hzLag=0.05, lfoToPitch=0, atk=0.01, dec=0.1, sus=0.8, rel=0.2,
 				pw=0.5, syncOut=0, syncIn=0, sync=0, drift=3, t_retrig=0,
-				rawOut=0, envOut=0, pitchMod=0, shapeMod=0, pwMod=0, mixMod=0, mixSign=1;
-			var sig, env, sinT, triT, sawT, sqT, w0, w1, w2, w3, lfoSig, modFreq,
-				syncedSaw, blended, wander, egate, shp, pwS, mixGain;
-			lfoSig = In.ar(lfoIn, 1);
+				rawOut=0, envOut=0, gateOut=0, maxMode=0,
+				pIn=0, pAmt=0, p12In=0, p12Amt=0, shIn=0, shAmt=0, pwIn=0, pwAmt=0,
+				egIn=0, egAmt=0, egP=0, modId=3;
+			var sig, env, sinT, triT, sawT, sqT, w, modFreq, syncedSaw, blended,
+				wander, keyg, egate, shp, pwS, pitchCv;
 			freq = Lag.kr(freq, hzLag);
-			// analog-style pitch drift: slow random wander of +-`drift` cents,
-			// rate picked randomly per oscillator so the two wander independently.
 			wander = LFNoise2.kr(Rand(0.15, 0.45)) * drift.clip(0, 20);
-			modFreq = freq * (2 ** (((lfoSig * lfoToPitch) + (wander / 100)
-				+ (InFeedback.ar(pitchMod, 1) * 12)) / 12));
-			modFreq = modFreq.clip(0.1, 20000); // keeps heavy patched FM sane
+			pitchCv = (InFeedback.ar(pIn, 1) * pAmt) + (InFeedback.ar(p12In, 1) * p12Amt);
+			modFreq = freq * (2 ** (((In.ar(lfoIn, 1) * lfoToPitch) + (wander / 100)
+				+ (pitchCv * 12)) / 12));
+			modFreq = modFreq.clip(0.1, 20000);
 			Out.ar(syncOut, modFreq);
-			shp = (Lag.kr(shape.clip(0, 3), 0.05) + (In.kr(shapeMod, 1) * 3)).clip(0, 3);
+			shp = (Lag.kr(shape.clip(0, 3), 0.05) + (A2K.kr(InFeedback.ar(shIn, 1)) * shAmt * 3)).clip(0, 3);
 			triT = LFTri.ar(modFreq);
-			// sine shaped from the triangle (soft tanh), like 3340-style
-			// oscillators -- measured ~1.8% THD, an analog-like impure sine.
-			sinT = (triT * 1.5).tanh / 1.5.tanh;
+			sinT = (triT * 1.5).tanh / 1.5.tanh; // analog-like shaped sine
 			sawT = Saw.ar(modFreq);
-			pwS = (pw + (In.kr(pwMod, 1) * 0.48)).clip(0.02, 0.98);
+			pwS = (pw + (A2K.kr(InFeedback.ar(pwIn, 1)) * pwAmt * 0.48)).clip(0.02, 0.98);
 			sqT = Pulse.ar(modFreq, pwS);
-			w0 = (1 - (shp - 0).abs).clip(0, 1);
-			w1 = (1 - (shp - 1).abs).clip(0, 1);
-			w2 = (1 - (shp - 2).abs).clip(0, 1);
-			w3 = (1 - (shp - 3).abs).clip(0, 1);
-			blended = (sinT * w0) + (triT * w1) + (sawT * w2) + (sqT * w3);
+			w = Array.fill(4, { arg i; (1 - (shp - i).abs).clip(0, 1) });
+			blended = (sinT * w[0]) + (triT * w[1]) + (sawT * w[2]) + (sqT * w[3]);
 			syncedSaw = SyncSaw.ar(In.ar(syncIn, 1).max(1), modFreq);
 			sig = Select.ar(sync.clip(0, 1), [blended, syncedSaw]);
-			// retrig: gate drops to 0 for exactly one control block, so the
-			// envelope restarts its attack from wherever it currently is.
-			egate = gate * (1 - Trig1.kr(t_retrig, ControlDur.ir));
+			keyg = gate * (1 - Trig1.kr(t_retrig, ControlDur.ir));
+			egate = Select.kr(egP, [keyg, A2K.kr(InFeedback.ar(egIn, 1) * egAmt) > 0.1]);
 			env = EnvGen.kr(Env.new([0, 1, sus.clip(0, 1), 0],
 				[atk.max(0.002), dec.max(0.001), rel.max(0.003)], [-1, -4, -4], 2), egate);
-			// patched "mix": positive pushes toward osc2, negative toward osc1
-			mixGain = 1 - (In.kr(mixMod, 1) * mixSign).clip(0, 1);
-			Out.ar(rawOut, sig);            // patch source: the raw, always-running oscillator
-			Out.ar(envOut, K2A.ar(env));    // patch source: amp envelope (both oscs sum here)
-			Out.ar(out, sig * env * level * mixGain);
+			Out.ar(rawOut, sig);
+			ReplaceOut.ar(envOut, max(In.ar(envOut, 1) * maxMode, K2A.ar(env)));
+			ReplaceOut.ar(gateOut, max(In.ar(gateOut, 1) * maxMode, K2A.ar(gate > 0)));
+			Out.ar(out, sig * env * level);
+			// live values for the screen: pitch offset in semitones from
+			// cables + vibrato (drift left out), shape, pulse width
+			SendReply.kr(Impulse.kr(15), '/neutron_mod',
+				[A2K.kr((In.ar(lfoIn, 1) * lfoToPitch) + (pitchCv * 12)), shp, pwS], modId);
 		}).add;
 
-		SynthDef(\neutron_noise, { arg out=0, level=0, gate=0, levelMod=0;
+		// noise: white noise always on the NOISE jack; pink noise into the mixer
+		SynthDef(\neutron_noise, { arg out=0, whiteOut=0, level=0, gate=0;
 			var env = EnvGen.kr(Env.asr(0.005, 1, 0.05), gate, doneAction: 0);
-			var lv = (Lag.kr(level, 0.05) + (In.kr(levelMod, 1) * 0.5)).clip(0, 1);
-			Out.ar(out, PinkNoise.ar(1) * lv * env);
+			Out.ar(whiteOut, WhiteNoise.ar(1));
+			Out.ar(out, PinkNoise.ar(1) * Lag.kr(level, 0.05) * env);
 		}).add;
 
-		SynthDef(\neutron_fx, { arg in=0, out=0, lfoIn=0, cutoff=1200, res=0.3, mode=0,
-				drive=0, dtime=0.3, dfb=0.3, dmix=0, level=0.7, lfoToCutoff=0,
+		// VCF -> OVERDRIVE -> VCA -> DELAY, with ENV 2. each stage's input is
+		// its normal (the previous stage, zero latency) unless patched.
+		SynthDef(\neutron_fx, { arg mixIn=0, out=0, cutoff=1200, res=0.3, mode=0,
+				drive=0, dtime=0.3, dfb=0.3, dmix=0, level=0.7, modDepth=0,
 				fgate=0, fatk=0.01, fdec=0.2, fsus=0, frel=0.2, fenvAmt=0,
-				keyTrackHz=261.6256, keyTrackAmt=0, tone=0.7, t_fretrig=0,
-				fenvOut=0, cutMod=0, resMod=0, driveMod=0, dtimeMod=0, dfbMod=0, vcaMod=0;
-			var sig, rq, lp, bp, hp, filt, driven, dline, fbIn, mixed, lfoSig, fenv,
-				modCutoff, toneHz, seed, seedAmt, resM, drv, dt, fb, fg;
-			resM = (res + (In.kr(resMod, 1) * 0.5)).clip(0, 1);
-			// noise seed for near-self-oscillation (see file header)
-			seedAmt = (resM ** 5) * 0.45;
-			seed = WhiteNoise.ar(1) * seedAmt;
-			sig = In.ar(in, 1) + seed;
-			lfoSig = In.ar(lfoIn, 1);
-			fg = fgate * (1 - Trig1.kr(t_fretrig, ControlDur.ir));
+				keyTrackHz=261.6256, keyTrackAmt=0, tone=0.7, t_fretrig=0, dtype=1,
+				vcf1Out=0, vcf2Out=0, odOut=0, vcaOut=0, outputOut=0, fenvOut=0,
+				vcfIn=0, vcfAmt=0, vcfP=0, fmIn=0, fmAmt=0, resIn=0, resAmt=0,
+				odIn=0, odAmt=0, odP=0, vcaIn=0, vcaAmt=0, vcaP=0,
+				vcaCvIn=0, vcaCvAmt=0, vcaCvP=0, dlyIn=0, dlyAmt=0, dlyP=0,
+				dtIn=0, dtAmt=0, eg2In=0, eg2Amt=0, eg2P=0;
+			var rd = { arg b, a; InFeedback.ar(b, 1) * a };
+			var sig, rq, lp, bp, hp, filt, filt2, driven, od, vcaSig, vca, dIn, dline,
+				fbIn, mixed, fenv, modCutoff, toneHz, seed, resM, drv, dt, fb, fg,
+				selfOsc, sing, bbdFc, fcIn, fcOut, wow, hiss, fbSig, dClean, dBBD, vcaGain;
+			resM = (res + (A2K.kr(rd.(resIn, resAmt)) * 0.5)).clip(0, 1);
+			// the "singing" only exists near maximum resonance: it fades in
+			// from 0.9 to 1. (it used to leak in at ANY resonance, as a quiet
+			// constant tone + hiss at the cutoff that played with no notes
+			// and rang through the delay -- a bug.)
+			sing = ((resM - 0.9) / 0.1).clip(0, 1).squared;
+			seed = WhiteNoise.ar(1) * (sing * 0.03);
+			sig = Select.ar(vcfP, [In.ar(mixIn, 1), rd.(vcfIn, vcfAmt)]);
+			sig = (sig + seed).tanh; // analog-style input saturation
+			fg = Select.kr(eg2P, [fgate * (1 - Trig1.kr(t_fretrig, ControlDur.ir)),
+				A2K.kr(rd.(eg2In, eg2Amt)) > 0.1]);
 			fenv = EnvGen.kr(Env.new([0, 1, fsus.clip(0, 1), 0],
 				[fatk.max(0.002), fdec.max(0.001), frel.max(0.003)], [-1, -4, -4], 2), fg);
-			Out.ar(fenvOut, K2A.ar(fenv)); // patch source: filter envelope
-			modCutoff = Lag.kr(cutoff, 0.02) + (lfoSig * lfoToCutoff) + (fenv * fenvAmt);
+			Out.ar(fenvOut, K2A.ar(fenv));
+			modCutoff = Lag.kr(cutoff, 0.02) + (fenv * fenvAmt);
 			modCutoff = modCutoff * ((keyTrackHz / 261.6256) ** keyTrackAmt);
-			modCutoff = modCutoff * (2 ** (InFeedback.ar(cutMod, 1) * 4));
+			modCutoff = modCutoff * (2 ** (rd.(fmIn, fmAmt) * modDepth));
 			modCutoff = modCutoff.clip(20, 12000);
 			rq = (1 - (resM * 0.98)).max(0.02);
 			lp = RLPF.ar(sig, modCutoff, rq);
 			hp = RHPF.ar(sig, modCutoff, rq);
 			bp = BPF.ar(sig, modCutoff, rq);
 			filt = Select.ar(mode.clip(0, 2), [lp, bp, hp]);
-			// sqrt-curved so the drive front-loads early in the knob's travel
-			// (the linear version was nearly inaudible over the first quarter).
-			drv = (Lag.kr(drive.clip(0, 1), 0.02) + In.kr(driveMod, 1)).clip(0, 1).sqrt;
-			driven = (filt * (1 + (drv * 9))).tanh;
-			sig = XFade2.ar(filt, driven, (drv * 2) - 1);
+			filt2 = Select.ar(mode.clip(0, 2), [hp, sig - bp, lp]); // VCF 2: complementary
+			selfOsc = SinOsc.ar(modCutoff) * (sing * 0.35); // sings at max resonance
+			filt = filt + selfOsc;
+			Out.ar(vcf1Out, filt);
+			Out.ar(vcf2Out, filt2);
+			// OVERDRIVE (sqrt-curved drive, then tone)
+			od = Select.ar(odP, [filt, rd.(odIn, odAmt)]);
+			drv = Lag.kr(drive.clip(0, 1), 0.02).sqrt;
+			driven = (od * (1 + (drv * 9))).tanh;
+			od = XFade2.ar(od, driven, (drv * 2) - 1);
 			toneHz = (tone.clip(0, 1) * 14500) + 500;
-			sig = LPF.ar(sig, toneHz);
-			dt = (Lag.kr(dtime.clip(0.01, 1.2), 0.05) * (2 ** (In.kr(dtimeMod, 1) * 2))).clip(0.01, 1.2);
-			fb = (Lag.kr(dfb.clip(0, 1), 0.02) + (In.kr(dfbMod, 1) * 0.5)).clip(0, 1);
+			od = LPF.ar(od, toneHz);
+			Out.ar(odOut, od);
+			// VCA: normalled fully open (see header)
+			vcaSig = Select.ar(vcaP, [od, rd.(vcaIn, vcaAmt)]);
+			vcaGain = Select.ar(vcaCvP, [K2A.ar(1), rd.(vcaCvIn, vcaCvAmt).clip(0, 1)]);
+			vca = vcaSig * vcaGain;
+			Out.ar(vcaOut, vca);
+			// DELAY: dtype 1 = BBD, 0 = clean
+			dIn = Select.ar(dlyP, [vca, rd.(dlyIn, dlyAmt)]);
+			dt = (Lag.kr(dtime.clip(0.01, 1.2), 0.05) * (2 ** (A2K.kr(rd.(dtIn, dtAmt)) * 2))).clip(0.01, 1.2);
+			fb = Lag.kr(dfb.clip(0, 1), 0.02);
+			bbdFc = ((4096 / (2 * dt)) * 0.5).clip(400, 9000);
+			fcIn = Select.kr(dtype, [20000, bbdFc]);
+			fcOut = bbdFc;
+			wow = 1 + (dtype * ((LFNoise2.kr(0.7) * 0.002) + (SinOsc.kr(0.25) * 0.001)));
+			hiss = WhiteNoise.ar(0.0015) * dtype;
 			fbIn = LocalIn.ar(1);
-			dline = DelayL.ar(sig + (fbIn * fb * 0.9), 1.3, dt);
-			dline = LPF.ar(dline, 3500);
+			fbSig = fbIn * fb * 0.9;
+			fbSig = Select.ar(dtype, [fbSig, (fbSig * 1.5).tanh / 1.5]);
+			dline = DelayC.ar(LPF.ar(dIn + fbSig + hiss, fcIn), 1.4, (dt * wow).clip(0.005, 1.35));
+			dClean = LPF.ar(dline, 3500);
+			dBBD = HPF.ar(LPF.ar(LPF.ar(dline, fcOut), fcOut), 40);
+			dline = Select.ar(dtype, [dClean, dBBD]);
 			LocalOut.ar(dline);
-			mixed = (sig * (1 - dmix)) + (dline * dmix.clip(0, 1));
-			mixed = mixed * level * (1 + InFeedback.ar(vcaMod, 1)).clip(0, 2);
-			mixed = Limiter.ar(mixed, 0.95);
-			Out.ar(out, mixed ! 2);
-		}).add;
-
-		// one patch cable: source bus -> (clipped, scaled) -> destination bus.
-		// clip keeps the summed amp env (two oscillators) within -1..1.
-		SynthDef(\neutron_cable, { arg in=0, out=0, amt=0;
-			Out.ar(out, In.ar(in, 1).clip(-1, 1) * Lag.kr(amt, 0.03));
-		}).add;
-		// control-rate version, for the 11 control-rate destinations
-		SynthDef(\neutron_cable_k, { arg in=0, out=0, amt=0;
-			Out.kr(out, A2K.kr(In.ar(in, 1)).clip(-1, 1) * Lag.kr(amt, 0.03));
-		}).add;
-
-		// LFO2: a second, patch-only LFO (patch bay row 6). control rate (very
-		// cheap), 0.01-50 hz, 7 morphable shapes: sine, triangle, saw, square,
-		// ramp, S&H (stepped random) and random (smooth random).
-		SynthDef(\neutron_lfo2, { arg srcOut=0, rate=0.5, shape=0;
-			var r = rate.clip(0.01, 50);
-			var sh = shape.clip(0, 6);
-			var sigs = [SinOsc.kr(r), LFTri.kr(r), LFSaw.kr(r),
-				(LFPulse.kr(r, 0, 0.5) * 2) - 1, LFSaw.kr(r).neg,
-				LFNoise0.kr(r), LFNoise2.kr(r)];
-			var sig = Mix.fill(7, { arg i; sigs[i] * (1 - (sh - i).abs).clip(0, 1) });
-			Out.ar(srcOut, K2A.ar(sig));
+			mixed = ((dIn * (1 - dmix)) + (dline * dmix.clip(0, 1))) * level;
+			Out.ar(outputOut, mixed);
+			SendReply.kr(Impulse.kr(15), '/neutron_mod', [A2K.kr(modCutoff), resM, dt, A2K.kr(vcaGain)], 9);
+			Out.ar(out, Limiter.ar(mixed, 0.95) ! 2);
 		}).add;
 
 		context.server.sync;
 
-		// node order: lfo first; osc1 before osc2 (osc2 reads osc1's sync freq
-		// in the same block); oscs/noise before fx. cables are added at the
-		// TAIL of the group, after every source has been written this block.
-		lfoSynth = Synth.new(\neutron_lfo, [\out, lfoBus.index,
-			\srcOut, srcBus.index, \rateMod, modBusK.index + 12], context.xg);
-		lfo2Synth = Synth.after(lfoSynth, \neutron_lfo2, [\srcOut, srcBus.index + 5]);
-		osc1 = Synth.after(lfo2Synth, \neutron_osc,
-			[\out, oscBus.index, \lfoIn, lfoBus.index,
-			 \syncOut, oscSyncBus.index, \syncIn, syncDummyBus.index,
-			 \rawOut, srcBus.index + 3, \envOut, srcBus.index + 2,
-			 \pitchMod, modBus.index + 0, \shapeMod, modBusK.index + 2,
-			 \pwMod, modBusK.index + 4, \mixMod, modBusK.index + 6, \mixSign, 1]);
-		osc2 = Synth.after(osc1, \neutron_osc,
-			[\out, oscBus.index, \lfoIn, lfoBus.index,
-			 \syncOut, syncDummyBus.index, \syncIn, oscSyncBus.index,
-			 \rawOut, srcBus.index + 4, \envOut, srcBus.index + 2,
-			 \pitchMod, modBus.index + 1, \shapeMod, modBusK.index + 3,
-			 \pwMod, modBusK.index + 5, \mixMod, modBusK.index + 6, \mixSign, -1]);
-		noiseSynth = Synth.after(osc2, \neutron_noise,
-			[\out, oscBus.index, \levelMod, modBusK.index + 14]);
-		fxSynth = Synth.after(noiseSynth, \neutron_fx,
-			[\in, oscBus.index, \out, context.out_b.index, \lfoIn, lfoBus.index,
-			 \fenvOut, srcBus.index + 1,
-			 \cutMod, modBus.index + 7, \resMod, modBusK.index + 8,
-			 \driveMod, modBusK.index + 9, \dtimeMod, modBusK.index + 10,
-			 \dfbMod, modBusK.index + 11, \vcaMod, modBus.index + 13]);
+		// node order follows the normal signal flow, so the normal path has no
+		// extra latency: modulators, utilities, noise, osc1 (writes sync freq
+		// and ENV 1 first), osc2, then the VCF/OD/VCA/DELAY chain.
+		lfoSynth = Synth.new(\neutron_lfo, [\out, ob.(89), \uniOut, ob.(90)], context.xg);
+		lfo2Synth = Synth.after(lfoSynth, \neutron_lfo2, [\out, ob.(100)]);
+		utilSynth = Synth.after(lfo2Synth, \neutron_util, [\invOut, ob.(88),
+			\mult1Out, ob.(92), \mult2Out, ob.(93), \att1Out, ob.(95), \att2Out, ob.(96),
+			\slewOut, ob.(97), \sum1Out, ob.(98), \sum2Out, ob.(99), \shOut, ob.(91)]);
+		noiseSynth = Synth.after(utilSynth, \neutron_noise, [\out, ob.(79), \whiteOut, ob.(85)]);
+		osc1 = Synth.after(noiseSynth, \neutron_osc, [\out, ob.(79), \lfoIn, ob.(89),
+			\syncOut, oscSyncBus.index, \syncIn, syncDummyBus.index,
+			\rawOut, ob.(77), \envOut, ob.(86), \gateOut, ob.(94), \maxMode, 0]);
+		osc2 = Synth.after(osc1, \neutron_osc, [\out, ob.(79), \lfoIn, ob.(89),
+			\syncOut, syncDummyBus.index, \syncIn, oscSyncBus.index,
+			\rawOut, ob.(78), \envOut, ob.(86), \gateOut, ob.(94), \maxMode, 1, \modId, 6]);
+		fxSynth = Synth.after(osc2, \neutron_fx, [\mixIn, ob.(79), \out, context.out_b.index,
+			\vcf1Out, ob.(80), \vcf2Out, ob.(81), \odOut, ob.(82), \vcaOut, ob.(83),
+			\outputOut, ob.(84), \fenvOut, ob.(87)]);
 
-		// --- commands: voice 1 or 2 selects which oscillator ---
+		// input jacks 45-76 (index 0-31): [synths, bus arg, amount arg,
+		// patched-flag arg (or nil), normal bus (or nil = silent)]
+		inputTable = [
+			[[osc1], \pIn, \pAmt, nil, nil],               // 45 OSC 1 pitch
+			[[osc2], \pIn, \pAmt, nil, nil],               // 46 OSC 2 pitch
+			[[osc1, osc2], \p12In, \p12Amt, nil, nil],     // 47 OSC 1+2 pitch
+			[[utilSynth], \invIn, \invAmt, nil, nil],      // 48 INVERT IN
+			[[osc1], \shIn, \shAmt, nil, nil],             // 49 SHAPE 1
+			[[osc2], \shIn, \shAmt, nil, nil],             // 50 SHAPE 2
+			[[osc1], \pwIn, \pwAmt, nil, nil],             // 51 PW 1
+			[[osc2], \pwIn, \pwAmt, nil, nil],             // 52 PW 2
+			[[fxSynth], \vcfIn, \vcfAmt, \vcfP, nil],      // 53 VCF IN (normal: OSC MIX)
+			[[fxSynth], \fmIn, \fmAmt, nil, ob.(89)],      // 54 FREQ MOD (normal: LFO)
+			[[fxSynth], \resIn, \resAmt, nil, nil],        // 55 RES
+			[[fxSynth], \odIn, \odAmt, \odP, nil],         // 56 OD IN (normal: VCF 1)
+			[[fxSynth], \vcaIn, \vcaAmt, \vcaP, nil],      // 57 VCA IN (normal: OVERDRIVE)
+			[[fxSynth], \vcaCvIn, \vcaCvAmt, \vcaCvP, nil],// 58 VCA CV (normal: open)
+			[[fxSynth], \dlyIn, \dlyAmt, \dlyP, nil],      // 59 DELAY IN (normal: VCA)
+			[[fxSynth], \dtIn, \dtAmt, nil, nil],          // 60 DELAY TIME
+			[[osc1, osc2], \egIn, \egAmt, \egP, nil],      // 61 E.GATE 1 (normal: keys)
+			[[fxSynth], \eg2In, \eg2Amt, \eg2P, nil],      // 62 E.GATE 2 (normal: keys)
+			[[utilSynth], \shSrcIn, \shSrcAmt, nil, ob.(85)], // 63 S&H IN (normal: NOISE)
+			[[utilSynth], \shClkIn, \shClkAmt, \shClkP, nil], // 64 S&H CLOCK (normal: rate)
+			[[lfoSynth], \rateIn, \rateAmt, nil, nil],     // 65 LFO RATE
+			[[lfoSynth], \shapeIn, \shapeAmt, nil, nil],   // 66 LFO SHAPE
+			[[lfoSynth], \trigIn, \trigAmt, nil, nil],     // 67 LFO TRIG
+			[[utilSynth], \multIn, \multAmt, nil, nil],    // 68 MULT
+			[[utilSynth], \att1In, \att1Amt, nil, nil],    // 69 ATT1 IN
+			[[utilSynth], \att1CvIn, \att1CvAmt, nil, nil],// 70 ATT1 CV
+			[[utilSynth], \att2In, \att2Amt, nil, nil],    // 71 ATT2 IN
+			[[utilSynth], \slewIn, \slewAmt, nil, nil],    // 72 SLEW IN
+			[[utilSynth], \s1aIn, \s1aAmt, nil, nil],      // 73 SUM1 A
+			[[utilSynth], \s1bIn, \s1bAmt, nil, nil],      // 74 SUM1 B
+			[[utilSynth], \s2aIn, \s2aAmt, nil, nil],      // 75 SUM2 A
+			[[utilSynth], \s2bIn, \s2bAmt, nil, nil]       // 76 SUM2 B
+		];
+		32.do({ arg i; this.setJack(i, -1, 1) }); // every input to its normal
+
+		// jack(input 0-31, output 0-23 or -1 to unplug, amount)
+		this.addCommand("jack", "iif", { arg msg;
+			var i = msg[1].asInteger, o = msg[2].asInteger;
+			if((i >= 0) && (i < 32) && (o < 24), { this.setJack(i, o, msg[3]) });
+		});
+		this.addCommand("jackClear", "i", { arg msg;
+			32.do({ arg i; this.setJack(i, -1, 1) });
+		});
 
 		this.addCommand("noteOn", "if", { arg msg;
 			var voice = msg[1].asInteger;
-			var hz = msg[2];
 			if((voice == 1) || (voice == 2), { tokens[voice] = tokens[voice] + 1 });
-			if(voice == 1, { osc1.set(\freq, hz, \gate, 1) });
-			if(voice == 2, { osc2.set(\freq, hz, \gate, 1) });
+			if(voice == 1, { osc1.set(\freq, msg[2], \gate, 1) });
+			if(voice == 2, { osc2.set(\freq, msg[2], \gate, 1) });
 		});
-
 		this.addCommand("noteOff", "i", { arg msg;
 			var voice = msg[1].asInteger;
-			// bumping the token cancels a pending full-retrig "gate open", so a
-			// key released within the 7 ms restart window can't get stuck on
 			if((voice == 1) || (voice == 2), { tokens[voice] = tokens[voice] + 1 });
 			if(voice == 1, { osc1.set(\gate, 0) });
 			if(voice == 2, { osc2.set(\gate, 0) });
 		});
-
-		// restart this voice's amp envelope AND the shared filter envelope
-		// from their current level -- sent by the script on every NEW key
-		// press when retrig is on (not on in-place octave/root retunes).
 		this.addCommand("retrig", "i", { arg msg;
 			var voice = msg[1].asInteger;
 			if(voice == 1, { osc1.set(\t_retrig, 1) });
 			if(voice == 2, { osc2.set(\t_retrig, 1) });
 			fxSynth.set(\t_fretrig, 1);
 		});
-
-		// FULL retrig: restart this voice's amp envelope and the filter
-		// envelope from ZERO. a forced 6 ms release (gate = -1.006) fades the
-		// note out first -- an instant drop to zero would click -- then 7 ms
-		// later the gate reopens and the attack starts over from silence.
+		// FULL retrig: 6 ms forced fade, then the attack restarts from zero.
+		// tokens stop a key released inside that window from reopening.
 		this.addCommand("retrigFull", "i", { arg msg;
 			var voice = msg[1].asInteger;
 			var syn = if(voice == 1, { osc1 }, { if(voice == 2, { osc2 }, { nil }) });
@@ -298,92 +358,35 @@ Engine_Neutron : CroneEngine {
 			});
 		});
 
-		// patch(src 0-5, dst 0-14, amount -1..1). amount 0 removes the cable
-		// (frees its synth); otherwise the cable is created or its amount set.
-		this.addCommand("patch", "iif", { arg msg;
-			var src = msg[1].asInteger, dst = msg[2].asInteger, amt = msg[3];
-			var key = (src * 15) + dst;
-			if((src >= 0) && (src < 6) && (dst >= 0) && (dst < 15), {
-				var audioRate = [0, 1, 7, 13].includes(dst);
-				var outBus = if(audioRate, { modBus.index + dst }, { modBusK.index + dst });
-				if(amt == 0, {
-					if(cables[key].notNil, {
-						cables[key].free;
-						cables.removeAt(key);
-						// a control bus keeps its last value: zero it once no
-						// cable writes this destination any more
-						if(audioRate.not && cables.keys.select({ arg k; (k % 15) == dst }).isEmpty, {
-							context.server.sendMsg(\c_set, outBus, 0);
-						});
-					});
-				}, {
-					if(cables[key].notNil, {
-						cables[key].set(\amt, amt);
-					}, {
-						cables[key] = Synth.tail(context.xg, if(audioRate, \neutron_cable, \neutron_cable_k),
-							[\in, srcBus.index + src, \out, outBus, \amt, amt]);
-					});
-				});
-			});
-		});
-
-		// remove every cable. takes a dummy int: every norns engine command
-		// here has at least one argument, to stay on the well-trodden path.
-		this.addCommand("patchClear", "i", { arg msg;
-			cables.do({ arg c; c.free });
-			cables = Dictionary.new;
-			15.do({ arg i; context.server.sendMsg(\c_set, modBusK.index + i, 0) });
-		});
-
-		// engine status for the script's screen: server DSP load in percent,
-		// polled once a second. if this poll never arrives, the script knows
-		// the engine isn't running and says so on screen.
-		this.addPoll(\neutron_cpu, { context.server.avgCPU ? 0 });
-
-		postln("Neutron engine: ready (" ++ cables.size ++ " cables)");
-
 		this.addCommand("oscShape", "if", { arg msg;
-			var voice = msg[1].asInteger;
-			if(voice == 1, { osc1.set(\shape, msg[2]) });
-			if(voice == 2, { osc2.set(\shape, msg[2]) });
+			if(msg[1].asInteger == 1, { osc1.set(\shape, msg[2]) });
+			if(msg[1].asInteger == 2, { osc2.set(\shape, msg[2]) });
 		});
-
 		this.addCommand("oscLevel", "if", { arg msg;
-			var voice = msg[1].asInteger;
-			if(voice == 1, { osc1.set(\level, msg[2]) });
-			if(voice == 2, { osc2.set(\level, msg[2]) });
+			if(msg[1].asInteger == 1, { osc1.set(\level, msg[2]) });
+			if(msg[1].asInteger == 2, { osc2.set(\level, msg[2]) });
 		});
-
-		this.addCommand("oscDrift", "f", { arg msg;
-			osc1.set(\drift, msg[1]); osc2.set(\drift, msg[1]);
-		});
-
 		this.addCommand("oscPw", "if", { arg msg;
-			var voice = msg[1].asInteger;
-			if(voice == 1, { osc1.set(\pw, msg[2]) });
-			if(voice == 2, { osc2.set(\pw, msg[2]) });
+			if(msg[1].asInteger == 1, { osc1.set(\pw, msg[2]) });
+			if(msg[1].asInteger == 2, { osc2.set(\pw, msg[2]) });
 		});
-
+		this.addCommand("oscDrift", "f", { arg msg; osc1.set(\drift, msg[1]); osc2.set(\drift, msg[1]); });
 		this.addCommand("oscSync", "i", { arg msg; osc2.set(\sync, msg[1]); });
-
-		this.addCommand("glide", "f", { arg msg;
-			osc1.set(\hzLag, msg[1]);
-			osc2.set(\hzLag, msg[1]);
-		});
-
+		this.addCommand("glide", "f", { arg msg; osc1.set(\hzLag, msg[1]); osc2.set(\hzLag, msg[1]); });
 		this.addCommand("noiseLevel", "f", { arg msg; noiseSynth.set(\level, msg[1]); });
 		this.addCommand("noiseGate", "i", { arg msg; noiseSynth.set(\gate, msg[1]); });
 
 		this.addCommand("cutoff", "f", { arg msg; fxSynth.set(\cutoff, msg[1]); });
 		this.addCommand("resonance", "f", { arg msg; fxSynth.set(\res, msg[1]); });
 		this.addCommand("filterMode", "i", { arg msg; fxSynth.set(\mode, msg[1]); });
+		this.addCommand("modDepth", "f", { arg msg; fxSynth.set(\modDepth, msg[1]); });
 		this.addCommand("drive", "f", { arg msg; fxSynth.set(\drive, msg[1]); });
 		this.addCommand("driveTone", "f", { arg msg; fxSynth.set(\tone, msg[1]); });
 		this.addCommand("delayTime", "f", { arg msg; fxSynth.set(\dtime, msg[1]); });
 		this.addCommand("delayFeedback", "f", { arg msg; fxSynth.set(\dfb, msg[1]); });
 		this.addCommand("delayMix", "f", { arg msg; fxSynth.set(\dmix, msg[1]); });
+		this.addCommand("delayType", "i", { arg msg; fxSynth.set(\dtype, msg[1]); });
 		this.addCommand("outputLevel", "f", { arg msg; fxSynth.set(\level, msg[1]); });
-
 		this.addCommand("filterKeyTrackHz", "f", { arg msg; fxSynth.set(\keyTrackHz, msg[1]); });
 		this.addCommand("filterKeyTrackAmount", "f", { arg msg; fxSynth.set(\keyTrackAmt, msg[1]); });
 
@@ -391,9 +394,8 @@ Engine_Neutron : CroneEngine {
 		this.addCommand("ampDecay", "f", { arg msg; osc1.set(\dec, msg[1]); osc2.set(\dec, msg[1]); });
 		this.addCommand("ampSustain", "f", { arg msg; osc1.set(\sus, msg[1]); osc2.set(\sus, msg[1]); });
 		this.addCommand("ampRelease", "f", { arg msg; osc1.set(\rel, msg[1]); osc2.set(\rel, msg[1]); });
-
 		this.addCommand("filterEnvGate", "i", { arg msg;
-			tokens[0] = tokens[0] + 1; // cancels a pending full-retrig reopen
+			tokens[0] = tokens[0] + 1;
 			fxSynth.set(\fgate, msg[1]);
 		});
 		this.addCommand("filterAttack", "f", { arg msg; fxSynth.set(\fatk, msg[1]); });
@@ -404,28 +406,56 @@ Engine_Neutron : CroneEngine {
 
 		this.addCommand("lfoRate", "f", { arg msg; lfoSynth.set(\rate, msg[1]); });
 		this.addCommand("lfoShape", "f", { arg msg; lfoSynth.set(\shape, msg[1]); });
+		this.addCommand("lfoToPitch", "f", { arg msg; osc1.set(\lfoToPitch, msg[1]); osc2.set(\lfoToPitch, msg[1]); });
 		this.addCommand("lfo2Rate", "f", { arg msg; lfo2Synth.set(\rate, msg[1]); });
 		this.addCommand("lfo2Shape", "f", { arg msg; lfo2Synth.set(\shape, msg[1]); });
-		this.addCommand("lfoToPitch", "f", { arg msg;
-			osc1.set(\lfoToPitch, msg[1]); osc2.set(\lfoToPitch, msg[1]);
+		this.addCommand("lfoReset", "i", { arg msg;
+			if(msg[1].asInteger == 1, { lfoSynth.set(\t_reset, 1) });
+			if(msg[1].asInteger == 2, { lfo2Synth.set(\t_reset, 1) });
 		});
-		this.addCommand("lfoToCutoff", "f", { arg msg; fxSynth.set(\lfoToCutoff, msg[1]); });
+
+		this.addCommand("att1", "f", { arg msg; utilSynth.set(\att1, msg[1]); });
+		this.addCommand("att2", "f", { arg msg; utilSynth.set(\att2, msg[1]); });
+		this.addCommand("slewTime", "f", { arg msg; utilSynth.set(\slewTime, msg[1]); });
+		this.addCommand("shRate", "f", { arg msg; utilSynth.set(\shRate, msg[1]); });
+		this.addCommand("shGlide", "f", { arg msg; utilSynth.set(\shGlide, msg[1]); });
+
+		this.addPoll(\neutron_cpu, { context.server.avgCPU ? 0 });
+
+		// live modulated values (15 per second from the synths), one poll
+		// each; the script only starts the ones it is showing
+		modVals = Array.fill(13, 0);
+		modFunc = OSCFunc({ arg msg;
+			var base = msg[2].asInteger;
+			msg[3..].do({ arg v, k; if((base + k) < 13, { modVals[base + k] = v }) });
+		}, '/neutron_mod');
+		[\neutron_mod_lrate, \neutron_mod_lshape, \neutron_mod_att1,
+			\neutron_mod_pitch1, \neutron_mod_shape1, \neutron_mod_pw1,
+			\neutron_mod_pitch2, \neutron_mod_shape2, \neutron_mod_pw2,
+			\neutron_mod_cutoff, \neutron_mod_res, \neutron_mod_dtime, \neutron_mod_vca
+		].do({ arg name, i; this.addPoll(name, { modVals[i] }) });
+		postln("Neutron engine v2: ready");
+	}
+
+	// point input i (0-31) at output o (0-23) with an amount, or (o < 0)
+	// back at its normal / silence
+	setJack { arg i, o, amt;
+		var e = inputTable[i];
+		var bus, a, p;
+		if(o < 0, {
+			bus = e[4] ? zeroBus.index; a = 1; p = 0;
+		}, {
+			bus = outBus.index + o; a = amt; p = 1;
+		});
+		e[0].do({ arg syn;
+			syn.set(e[1], bus, e[2], a);
+			if(e[3].notNil, { syn.set(e[3], p) });
+		});
 	}
 
 	free {
-		cables.do({ arg c; c.free });
-		lfoSynth.free;
-		lfo2Synth.free;
-		osc1.free;
-		osc2.free;
-		noiseSynth.free;
-		fxSynth.free;
-		oscBus.free;
-		lfoBus.free;
-		oscSyncBus.free;
-		syncDummyBus.free;
-		srcBus.free;
-		modBus.free;
-		modBusK.free;
+		if(modFunc.notNil, { modFunc.free });
+		[lfoSynth, lfo2Synth, utilSynth, noiseSynth, osc1, osc2, fxSynth].do({ arg x; x.free });
+		[outBus, zeroBus, oscSyncBus, syncDummyBus].do({ arg b; b.free });
 	}
 }
